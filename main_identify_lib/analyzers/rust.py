@@ -1,7 +1,8 @@
 """Rust std entry-chain recognition, independent of compiler symbol names."""
 
-from ..model import Candidate, State
+from ..model import Candidate, State, Value
 from .base import StartupAnalyzer
+from .cpp import CppAnalyzer
 
 
 class RustAnalyzer(StartupAnalyzer):
@@ -149,6 +150,30 @@ class RustAnalyzer(StartupAnalyzer):
                                   "Rust runtime markers are present in the image"],
                                  path, chain, 94 if anchor else 90)
 
+    def inspect_direct_wrapper(self, function, path):
+        calls = getattr(self.t, "linear_calls", lambda ea: [])(function)
+        if len(calls) != 2 or any(c.indirect or c.tail or not self.b.is_callable(c.target) for c in calls):
+            return
+        initialize, application = calls
+        if (initialize.args[:2] != (Value("arg", 0), Value("arg", 1))
+                or application.target in path or application.target == initialize.target):
+            return
+        initializer, _, imported = CppAnalyzer(self.b).identity(initialize.target)
+        if imported or not self.b.is_callable(initializer):
+            return
+        stores = self.t.argument_global_stores(initializer)
+        if not any(abs(argc_address-argv_address) >= self.ptr
+                   for argc_address in stores.get(0, ()) for argv_address in stores.get(1, ())):
+            return
+        locations = getattr(self.b, "rust_panic_locations", lambda ea: [])(application.target)
+        if not locations:
+            return
+        self.add(application.target, function, "rust_direct_main",
+                 ["Verified C ABI main has a single microcode path with initialization then a direct call",
+                  "Initializer 0x%x stores argc and argv origins to separate writable globals" % initializer,
+                  "Direct call at 0x%x invokes code referencing Rust Location record 0x%x" % (application.ea, locations[0])],
+                 path, score=90)
+
     def analyze(self, native_roots=None, evidence=None):
         self.report.rust_evidence = self.b.rust_markers() if evidence is None else list(evidence)
         if not self.report.rust_evidence:
@@ -173,6 +198,9 @@ class RustAnalyzer(StartupAnalyzer):
                 continue
             before = len(self.report.candidates)
             self.inspect_wrapper(function, path, native_mains)
+            if (len(self.report.candidates) == before and native_roots is not None
+                    and self.has_runtime_evidence(self.report.rust_evidence)):
+                self.inspect_direct_wrapper(function, path)
             if len(self.report.candidates) > before:
                 proven_roots.add(function)
         self.report.scanned_functions = len(self.cache)

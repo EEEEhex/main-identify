@@ -17,6 +17,10 @@ class MainAnalyzer:
         report = self.analyze_language()
         if report.language in ("go", "rust"):
             native = self.native(auxiliary=report.language == "go")
+            if report.language == "rust" and not report.candidates and native.candidates:
+                retry = RustAnalyzer(self.b).analyze(native_roots=native.candidates, evidence=report.rust_evidence)
+                if retry.candidates:
+                    report = retry
             report.c_mains = [replace(c, role="c_main") for c in native.candidates]
             report.c_main_diagnostics = list(native.diagnostics)
             report.timings.update({"c_main_" + key: value for key,value in native.timings.items()})
@@ -55,7 +59,7 @@ class MainAnalyzer:
                 native.diagnostics.extend("Rust wrapper probe: " + message for message in rust.diagnostics
                                           if not message.startswith("No verified Rust main"))
                 native.diagnostics.append(
-                    "Rust source paths are present, but no Rust entry wrapper was verified at the recovered C ABI main; reporting the native CRT main.")
+                    "Rust markers are present, but no Rust entry wrapper was verified at the recovered C ABI main; reporting the native CRT main.")
                 return native
         rust = RustAnalyzer(self.b).analyze(evidence=markers)
         if rust.rust_evidence:

@@ -150,6 +150,62 @@ class MicroTracer:
         """Recover platform arguments before inferred call types discard them."""
         return self.run(start,abi_only=True)
 
+    def linear_calls(self, start):
+        """Calls on a small, branch-free microcode path from the entry."""
+        image = self.image(start, 64)
+        if image is None or image.truncated:
+            return []
+        block, seen = 0, set()
+        while block not in seen:
+            seen.add(block)
+            successors = list(image.mba.get_mblock(block).succset)
+            if not successors:
+                trace = self.run(start, max_instructions=64)
+                return [] if trace.truncated else trace.calls
+            if len(successors) != 1:
+                return []
+            block = successors[0]
+        return []
+
+    def argument_global_stores(self, start):
+        """Prove argc/argv origins stored to separate writable globals."""
+        image = self.image(start, 192)
+        if image is None or image.truncated:
+            return {}
+        self.frames += 1
+        context = Slice(self, image, self.frames, (), {}, {})
+        stores = []
+        for bi, block in enumerate(image.blocks):
+            for pos, ins in enumerate(block):
+                if ins.opcode == h.m_mov and ins.d.t == h.mop_v and ins.d.size == self.ptr:
+                    stores.append((bi, pos, ins.d.g, ins.l))
+        for bi, pos, ins in image.calls:
+            if (ins.opcode == h.m_call and ins.l.t == h.mop_h
+                    and ins.l.helper == "__atomic_exchange_n" and ins.d.t == h.mop_f
+                    and len(ins.d.f.args) == 3 and ins.d.f.args[1].size == self.ptr):
+                address = single(context.eval(ins.d.f.args[0], bi, pos))
+                if address.kind == "const":
+                    stores.append((bi, pos, address.value, ins.d.f.args[1]))
+        blocks = {}
+        result = {}
+        for bi, pos, address, operand in sorted(stores, key=lambda store: store[:2]):
+            if (self.b.is_readonly(address, self.ptr)
+                    or self.b.read_int(address, self.ptr) is None):
+                continue
+            values = context.eval(operand, bi, pos)
+            origins = blocks.setdefault(bi, {0: set(), 1: set()})
+            for index in origins:
+                origin = Value("arg", index)
+                allowed = {origin, const(0)} if index == 0 else {origin}
+                if origin in values and values <= allowed:
+                    origins[index].add(address)
+            if any(abs(argc_address-argv_address) >= self.ptr
+                   for argc_address in origins[0] for argv_address in origins[1]):
+                result = origins
+                break
+        self.slices += context.total_steps
+        return {} if context.reached_bound else result
+
     def call_graph(self, start, max_instructions=4096):
         """Resolve call targets without assuming a source language's ABI.
 

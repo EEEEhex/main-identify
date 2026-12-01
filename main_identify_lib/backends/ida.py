@@ -316,9 +316,29 @@ class IDABackend:
         f = ida_funcs.get_func(target) if target is not None else None
         return bool(f and f.start_ea == target and f.flags & ida_funcs.FUNC_NORET)
 
+    def rust_panic_locations(self, function):
+        """Validate referenced Rust Location records without selecting by name."""
+        ptr = self.bits // 8
+        locations = set()
+        for instruction in self.instructions(function, 4096):
+            for address in self.data_refs_from(instruction):
+                filename = self.read_int(address, ptr)
+                length = self.read_int(address+ptr, ptr)
+                line = self.read_int(address+2*ptr, 4)
+                column = self.read_int(address+2*ptr+4, 4)
+                if (filename is None or length is None or not 3 <= length <= 4096
+                        or line is None or not 0 < line <= 10_000_000
+                        or column is None or not 0 < column <= 1_000_000):
+                    continue
+                data = ida_bytes.get_bytes(filename, length)
+                if data and len(data) == length and data.endswith(b".rs") and b"\0" not in data:
+                    locations.add(address)
+        return sorted(locations)
+
     def rust_markers(self):
         needles = (b"/rustc/", b"library/std/src/", b"library\\std\\src\\",
-                   b".rustup", b"RUST_BACKTRACE", b"Rust cannot catch foreign exceptions",
+                   b".rustup", b"__rust_end_short_backtrace__", b"RUST_BACKTRACE",
+                   b"Rust cannot catch foreign exceptions",
                    b"fatal runtime error: initialization or cleanup bug")
         found = set()
         for start in idautils.Segments():
