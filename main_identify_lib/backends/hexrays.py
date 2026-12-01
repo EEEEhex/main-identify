@@ -206,6 +206,97 @@ class MicroTracer:
         self.slices += context.total_steps
         return {} if context.reached_bound else result
 
+    def exit_primitive(self, function):
+        """Recognize a small Linux exit syscall stub through SDK microcode."""
+        code = self.b.instructions(function, 32)
+        if not code or getattr(code, "truncated", False):
+            return None
+        image = self.image(function, 32)
+        if (image is None or image.truncated or len(image.calls) != 1
+                or any(len(list(image.mba.get_mblock(block).succset)) > 1 for block in range(image.mba.qty))):
+            return None
+        ins = image.calls[0][2]
+        if (ins.opcode == h.m_call and ins.l.t == h.mop_h
+                and ins.l.helper in ("sys_exit_group", "sys_exit")):
+            return ins.l.helper
+        return None
+
+    def dominating_call_before_exit(self, start, calls, allowed_calls=()):
+        """Find the last call that dominates a proven exit syscall wrapper."""
+        image = self.image(start, 4096, go_ranges=True)
+        if image is None or image.truncated or image.mba.qty > 512:
+            return []
+        reachable, pending = set(), [0]
+        while pending:
+            block = pending.pop()
+            if block in reachable:
+                continue
+            reachable.add(block)
+            pending.extend(image.mba.get_mblock(block).succset)
+        dominators = {block: set(reachable) for block in reachable}
+        dominators[0] = {0}
+        changed = True
+        while changed:
+            self.b.check_cancelled()
+            changed = False
+            for block in sorted(reachable-{0}):
+                predecessors = set(image.mba.get_mblock(block).predset) & reachable
+                common = set.intersection(*(dominators[p] for p in predecessors)) if predecessors else set()
+                updated = {block} | common
+                if updated != dominators[block]:
+                    dominators[block] = updated
+                    changed = True
+        positions = {ins.ea: (bi,pos) for bi,pos,ins in image.calls if bi in reachable}
+        direct = [call for call in calls if not call.indirect and call.target != start
+                  and self.b.is_callable(call.target) and call.ea in positions]
+        exits, result = {}, []
+        for termination in direct:
+            if termination.target not in exits:
+                exits[termination.target] = self.exit_primitive(termination.target)
+            primitive = exits[termination.target]
+            if not primitive:
+                continue
+            exit_block, exit_pos = positions[termination.ea]
+            preceding = []
+            for call in calls:
+                if call.ea not in positions or call.target == start:
+                    continue
+                block, pos = positions[call.ea]
+                if block in dominators[exit_block] and (block != exit_block or pos < exit_pos):
+                    preceding.append(call)
+            if preceding:
+                last = max(preceding, key=lambda call: (len(dominators[positions[call.ea][0]]), positions[call.ea][1]))
+                # Calls on alternative paths can hide the actual application
+                # entry behind an earlier common initializer. Reject them
+                # unless the language analyzer supplies a diagnostic proof.
+                ancestors, pending = set(), [exit_block]
+                while pending:
+                    block = pending.pop()
+                    if block in ancestors:
+                        continue
+                    ancestors.add(block)
+                    pending.extend(image.mba.get_mblock(block).predset)
+                last_block, last_pos = positions[last.ea]
+                after, pending = set(), [last_block]
+                while pending:
+                    block = pending.pop()
+                    if block in after or block not in ancestors:
+                        continue
+                    after.add(block)
+                    if block != exit_block:
+                        pending.extend(image.mba.get_mblock(block).succset)
+                intervening = []
+                for call in calls:
+                    if call.ea not in positions or call.ea in allowed_calls or call.ea == termination.ea:
+                        continue
+                    block, pos = positions[call.ea]
+                    if (block in after and (block != last_block or pos > last_pos)
+                            and (block != exit_block or pos < exit_pos)):
+                        intervening.append(call)
+                if not intervening and not last.indirect and self.b.is_callable(last.target):
+                    result.append((last, termination.ea, primitive))
+        return result
+
     def call_graph(self, start, max_instructions=4096):
         """Resolve call targets without assuming a source language's ABI.
 

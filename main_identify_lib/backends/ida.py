@@ -162,6 +162,10 @@ class IDABackend:
         bounds = self.go_function_bounds(ea)
         return bounds[0] if bounds else self.function_start(ea)
 
+    def is_legacy_go_function(self, ea):
+        return any(table.legacy and table.bounds(ea) is not None
+                   and table.bounds(ea)[0] == ea for table in self._go_tables)
+
     def is_static_go_funcval(self, ea, target):
         """Corroborate an initialized pointer, without claiming RW is readonly."""
         bounds = self.go_function_bounds(target)

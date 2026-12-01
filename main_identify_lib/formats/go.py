@@ -1,4 +1,4 @@
-"""Go 1.18/1.20+ pclntab address ranges, without reading function names.
+"""Go 1.2 and 1.18/1.20+ pclntab ranges, without reading function names.
 
 Layouts follow Go's runtime pcHeader/moduledata and debug/gosym. A zero
 textStart or modified magic needs a corroborating moduledata record.
@@ -8,7 +8,8 @@ from dataclasses import dataclass
 import struct
 
 
-MAGICS = (b'\xf0\xff\xff\xff', b'\xf1\xff\xff\xff')
+LEGACY_MAGIC = b'\xfb\xff\xff\xff'
+MAGICS = (b'\xf0\xff\xff\xff', b'\xf1\xff\xff\xff', LEGACY_MAGIC)
 
 
 @dataclass(frozen=True)
@@ -16,6 +17,7 @@ class GoTable:
     header: int
     starts: tuple
     modified: bool = False
+    legacy: bool = False
 
     def bounds(self, address):
         index = bisect_right(self.starts, address)-1
@@ -24,9 +26,39 @@ class GoTable:
         return None
 
 
+def parse_legacy_table(header, bits, read, is_code):
+    """Go 1.2 layout uses absolute PCs and pointer-sized table fields."""
+    ptr = bits//8
+    raw = read(header+8, ptr)
+    if not raw or len(raw) != ptr:
+        return None
+    count = int.from_bytes(raw, 'little')
+    if not 0 < count <= 1_000_000:
+        return None
+    size = (2*count+1)*ptr
+    data = read(header+8+ptr, size)
+    if not data or len(data) != size:
+        return None
+    word = 'Q' if ptr == 8 else 'I'
+    entries = struct.unpack('<'+word*(2*count+1), data)
+    pcs, records = entries[::2], entries[1::2]
+    if (not is_code(pcs[0]) or any(a >= b for a,b in zip(pcs,pcs[1:]))
+            or pcs[-1]-pcs[0] > 1024*1024*1024 or not read(pcs[-2],1)
+            or any(not 8+ptr+size <= offset < 128*1024*1024 for offset in records)):
+        return None
+    for index in {0,count//2,count-1}:
+        entry = read(header+records[index], ptr)
+        if not entry or len(entry) != ptr or int.from_bytes(entry,'little') != pcs[index]:
+            return None
+    return GoTable(header, tuple(pcs), legacy=True)
+
+
 def parse_table(header, bits, read, refs_to, is_code, allow_modified=False):
     """Return validated PC intervals, or None for malformed/unsupported data."""
     ptr = bits//8
+    prefix = read(header, 8)
+    if prefix == LEGACY_MAGIC+bytes((0,0,1,ptr)):
+        return parse_legacy_table(header,bits,read,is_code)
     raw = read(header, 8+8*ptr)
     if (not raw or len(raw) != 8+8*ptr
             or raw[4:8] != bytes((0,0,1,ptr))):

@@ -1,9 +1,10 @@
-"""Recover Go main.main from runtime diagnostics and a verified funcval call.
+"""Recover Go main.main from runtime diagnostics and verified call evidence.
 
 No application symbols or pclntab function names are consumed. Diagnostic
 strings identify the runtime caller; Hex-Rays resolves its actual call target.
 A readonly function-value cell or a corroborated static relocation distinguishes
 the linked main entry from cgo variables, callbacks, closures and morestack stubs.
+Legacy PC tables also permit direct calls corroborated by exit control flow.
 """
 from ..model import Candidate, Report
 
@@ -47,6 +48,18 @@ class GoAnalyzer:
             graph = self.t.call_graph(runtime_main)
             self.report.scanned_functions += 1
             self.report.go_evidence.extend(literal.decode() for literal in hits)
+            legacy = getattr(self.b, "is_legacy_go_function", lambda ea: False)
+            if legacy(runtime_main):
+                waiting = {address for address, _ in self.b.literal_references((b"panicwait",)).get(b"panicwait", ())}
+                allowed = {call.ea for call in graph.calls if waiting.intersection(call.data_refs)}
+                for call, exit_ea, primitive in self.t.dominating_call_before_exit(runtime_main, graph.calls, allowed):
+                    if legacy(call.target) and not self.t.exit_primitive(call.target):
+                        self.report.candidates.append(Candidate(
+                            call.target, runtime_main, 94, "go_runtime_main_direct",
+                            ["%d Go runtime diagnostics reference this validated legacy PC-table function" % len(hits),
+                             "Microcode call at 0x%x is the last call dominating termination at 0x%x" % (call.ea, exit_ea),
+                             "The termination wrapper contains the SDK syscall intrinsic %s" % primitive],
+                            [runtime_main, call.target], role="go_main"))
             for call in graph.calls:
                 target = call.target
                 if (not call.indirect or target == runtime_main
