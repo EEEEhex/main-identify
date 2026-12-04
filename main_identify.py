@@ -3,34 +3,20 @@ from pathlib import Path
 import json
 import sys
 import traceback
-import time
 
 # Support IDA's directory loader and File > Script file on all three hosts.
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-import ida_auto
 import ida_bytes
 import ida_funcs
 import ida_idaapi
 import ida_kernwin
 import ida_name
 
-from main_identify_lib.analyzer import MainAnalyzer
-from main_identify_lib.backends.ida import Cancelled, IDABackend
-
-
-def scan(use_names=False, interactive=False, language="auto", wait_for_analysis=False):
-    """Read-only API. Return a Report with candidates, proof chains, diagnostics."""
-    if wait_for_analysis:
-        ida_auto.auto_wait()
-    begin = time.monotonic()
-    report = MainAnalyzer(IDABackend(use_names=use_names, interactive=interactive), language).analyze()
-    report.timings["scan_seconds"] = round(time.monotonic() - begin, 4)
-    if not ida_auto.auto_is_ok():
-        report.diagnostics.append("IDA auto-analysis is still running; this scan used the currently available code and may be incomplete.")
-    return report
+from main_identify_lib.api import scan
+from main_identify_lib.backends.ida import Cancelled
 
 
 def apply_candidate(candidate, name=None):
