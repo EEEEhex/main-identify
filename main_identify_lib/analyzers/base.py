@@ -26,7 +26,9 @@ class StartupAnalyzer:
         return self.cache[ea]
 
     def code(self, value):
-        return value.value if value.kind == "const" and self.b.is_callable(value.value) else None
+        if value.kind == "const" and self.b.is_callable(value.value):
+            return getattr(self.b, "code_address", lambda ea: ea)(value.value)
+        return None
 
     def startup(self):
         start = self.b.entry

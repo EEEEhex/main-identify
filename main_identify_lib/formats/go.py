@@ -53,15 +53,17 @@ def parse_legacy_table(header, bits, read, is_code):
     return GoTable(header, tuple(pcs), legacy=True)
 
 
-def parse_table(header, bits, read, refs_to, is_code, allow_modified=False):
+def parse_table(header, bits, read, refs_to, is_code, allow_modified=False, quantum=1):
     """Return validated PC intervals, or None for malformed/unsupported data."""
     ptr = bits//8
     prefix = read(header, 8)
-    if prefix == LEGACY_MAGIC+bytes((0,0,1,ptr)):
+    if quantum not in (1, 4):
+        return None
+    if prefix == LEGACY_MAGIC+bytes((0,0,quantum,ptr)):
         return parse_legacy_table(header,bits,read,is_code)
     raw = read(header, 8+8*ptr)
     if (not raw or len(raw) != 8+8*ptr
-            or raw[4:8] != bytes((0,0,1,ptr))):
+            or raw[4:8] != bytes((0,0,quantum,ptr))):
         return None
     modified = raw[:4] not in MAGICS
     if modified and not allow_modified:

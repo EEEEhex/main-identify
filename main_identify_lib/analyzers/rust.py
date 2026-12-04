@@ -32,7 +32,7 @@ class RustAnalyzer(StartupAnalyzer):
             drop = b.read_int(address, p)
             methods = [b.read_int(address + n * p, p) for n in (3, 4, 5)]
             if (drop == 0 or b.is_callable(drop)) and all(b.is_callable(ea) for ea in methods):
-                result = tuple(dict.fromkeys(methods))
+                result = tuple(dict.fromkeys(getattr(b, "code_address", lambda ea: ea)(ea) for ea in methods))
         self.vtables[address] = result
         return result
 

@@ -50,6 +50,8 @@ class Instruction:
     size: int
     mnemonic: str
     operands: Tuple[DecodedOperand, ...] = ()
+    flow: Optional[str] = None
+    transfer: Optional[DecodedOperand] = None
 
 
 @dataclass

@@ -13,6 +13,9 @@ import idautils
 
 from ..model import Call, Trace, CallGraph, CallSite, UNKNOWN, Value, const
 from ..arch.x86_abi import X86ABI
+from ..arch.arm_abi import ARMABI
+from .regions import flow_kind, transfer_operand
+from .escape import stays_local
 
 
 class MicrocodeError(RuntimeError):
@@ -36,7 +39,7 @@ class MicroTracer:
         self.diagnostics = []
         self.frames = 0
         self.slices = 0
-        self.abi = X86ABI(backend)
+        self.abi = ARMABI(backend) if getattr(backend, "processor", "metapc") == "ARM" else X86ABI(backend)
 
     def metrics(self):
         return {"microcode_functions": len(self.images), "microcode_slice_queries": self.slices}
@@ -65,6 +68,7 @@ class MicroTracer:
         return UNKNOWN
 
     def image(self, start, limit, abi_only=False, go_ranges=False):
+        start = self.b.code_address(start)
         key = ((start, limit, "go_calls") if go_ranges else
                (start, limit, "abi") if abi_only else (start, limit))
         if key in self.images:
@@ -112,16 +116,24 @@ class MicroTracer:
                 # IDA can split a call-to-next PC acquisition into two code
                 # regions; Hex-Rays folds it away. Keep the continuation edge.
                 tails.append(ins)
-            if ins.mnemonic == "jmp" and ins.operands:
+            if flow_kind(ins) == "jump" and transfer_operand(ins):
                 if getattr(self.b, "is_switch_dispatch", lambda ea: False)(ins.ea):
                     continue
-                op = ins.operands[0]
+                op = transfer_operand(ins)
                 if op.kind != "near" or op.value not in code:
                     tails.append(ins)
         calls = (self.call_analysis or (start == self.b.entry and self.b.format == "ELF")) and not tails and not abi_only
         maturity = h.MMAT_CALLS if calls else h.MMAT_LOCOPT
         flags = h.DECOMP_NO_WAIT | (h.DECOMP_ALL_BLKS if all_blocks else 0)
         mba = h.gen_microcode(ranges, failure, None, flags, maturity)
+        if mba is None and calls and failure.code == h.MERR_BADCALL:
+            # Mixed Go/C databases can attach a Go prototype to a libc thunk.
+            # Earlier microcode still preserves the actual platform ABI.
+            failure = h.hexrays_failure_t()
+            mba = h.gen_microcode(ranges, failure, None, flags, h.MMAT_LOCOPT)
+            if mba is not None:
+                calls = False
+                self.diagnostics.append("CALLS call analysis failed at 0x%x; recovered LOCOPT platform-ABI microcode." % start)
         if mba is None:
             self.diagnostics.append("Microcode failed at 0x%x: %s" % (start, failure))
             self.images[key] = None
@@ -317,7 +329,7 @@ class MicroTracer:
         for bi, pos, ins in image.calls:
             self.b.check_cancelled()
             original = code.get(ins.ea)
-            if original is None or original.mnemonic != "call" or not original.operands:
+            if original is None or flow_kind(original) != "call" or not transfer_operand(original):
                 continue  # intrinsics and synthetic tail/PC-acquisition edges
             refs = set()
             cursor = previous[ins.ea]
@@ -328,14 +340,13 @@ class MicroTracer:
                 source = code[cursor]
                 if cursor + source.size != following:
                     break
-                if (source.mnemonic.startswith("j") or source.mnemonic.startswith("loop")
-                        or source.mnemonic in ("call", "ret", "retn", "ud2", "int3")):
+                if flow_kind(source):
                     break
                 refs.update(self.b.data_refs_from(cursor))
                 following = cursor
                 cursor = previous[cursor]
             refs.update(self.b.data_refs_from(ins.ea))
-            indirect = original.operands[0].kind != "near"
+            indirect = transfer_operand(original).kind != "near"
             funcval_context = self.abi.funcval_context(context, bi, pos) if indirect else None
             for value in context.target(ins, bi, pos):
                 target = value.value if value.kind == "const" else None
@@ -361,6 +372,8 @@ class MicroImage:
         self.stack_addressed = False
         self.addressed_ranges = []
         self.pointer_definitions = []
+        owner = ida_funcs.get_func(start)
+        self.frame_initialized = bool(owner and owner.start_ea == start and owner.flags & ida_funcs.FUNC_FRAME)
         for bi in range(mba.qty):
             block = mba.get_mblock(bi)
             insns = []
@@ -374,6 +387,13 @@ class MicroImage:
                 self.walk(ins, bi, pos)
                 ins = ins.next
             self.blocks.append(insns)
+        if not self.frame_initialized:
+            # BP/R11/X29 are ordinary preserved registers in functions that
+            # omit a frame pointer. Integer arithmetic on them is not an
+            # unknown address of this function's stack.
+            self.pointer_definitions = [(bi, pos, ins) for bi, pos, ins in self.pointer_definitions
+                                        if any(op.t == h.mop_r and op.r == tracer.abi.stack
+                                               for op in (ins.l, ins.r))]
         # Keep the MBA alive with its chains. Never mutate microcode, so chain
         # pointers remain valid throughout this image's lifetime.
         self.ud = mba.get_graph().get_ud(h.GC_REGS_AND_STKVARS)
@@ -391,7 +411,7 @@ class MicroImage:
             if best is None:
                 best = (start, 0, 0)
             _, bi, pos = best
-            op = tail.operands[0]
+            op = transfer_operand(tail)
             target = h.mop_t()
             if op.kind == "near":
                 target.make_gvar(op.value)
@@ -413,7 +433,12 @@ class MicroImage:
 
     def walk(self, ins, bi, pos):
         if (ins.opcode in (h.m_add, h.m_sub, h.m_mov) and ins.d.t == h.mop_r
-                and ins.d.r not in (self.t.abi.stack, self.t.abi.frame)
+                and ins.d.r == self.t.abi.frame
+                and any(op.t == h.mop_r and op.r == self.t.abi.stack for op in (ins.l, ins.r))):
+            self.frame_initialized = True
+        if (ins.opcode in (h.m_add, h.m_sub, h.m_mov, h.m_stx)
+                and (ins.opcode == h.m_stx or ins.d.t in (h.mop_r, h.mop_S, h.mop_v))
+                and (ins.d.t != h.mop_r or ins.d.r not in (self.t.abi.stack, self.t.abi.frame))
                 and any(op.t == h.mop_r and op.r in (self.t.abi.stack, self.t.abi.frame)
                         for op in (ins.l, ins.r))):
             self.stack_addressed = True
@@ -446,6 +471,7 @@ class Slice:
         self.args, self.memory, self.regs = args, memory, regs
         self.memo, self.active = {}, set()
         self.escape_cache = {}
+        self.local_address_cache = {}
         self.predecessor_cache = {}
         self.finding_escape = False
         self.steps = 0
@@ -514,6 +540,19 @@ class Slice:
         # can precede the call on the next iteration.
         return source in self.predecessor_cache[bi]
 
+    def raw_address_taken(self, off, size, bi=None, pos=None):
+        ranges = [(lo,width) for lo,width,source,at in self.im.addressed_ranges
+                  if self.address_precedes(source,at,bi,pos)]
+        for source, at, ins in self.im.pointer_definitions:
+            if not self.address_precedes(source,at,bi,pos):
+                continue
+            for value in self.eval_ins(ins, source, at):
+                if value.kind == "unknown":
+                    return True
+                if value.kind == "stack" and value.value[0] == self.frame:
+                    ranges.append((value.value[1], self.ptr))
+        return any(lo < off+size and off < lo+width for lo,width in ranges)
+
     def escapes(self, off, size, bi=None, pos=None):
         key = (off, size, bi, pos)
         if key in self.escape_cache:
@@ -522,11 +561,21 @@ class Slice:
             return True
         self.finding_escape = True
         try:
+            def local(source, at):
+                if bi is None:
+                    return False
+                local_key = (source, at, bi, pos)
+                if local_key not in self.local_address_cache:
+                    self.local_address_cache[local_key] = stays_local(self, source, at, bi, pos)
+                return self.local_address_cache[local_key]
+
             ranges = [(lo,width) for lo,width,source,at in self.im.addressed_ranges
-                      if self.address_precedes(source,at,bi,pos)]
+                      if self.address_precedes(source,at,bi,pos) and not local(source, at)]
             uncertain = False
             for source, at, ins in self.im.pointer_definitions:
                 if not self.address_precedes(source,at,bi,pos):
+                    continue
+                if local(source, at):
                     continue
                 for v in self.eval_ins(ins, source, at):
                     if v.kind == "stack" and v.value[0] == self.frame:
@@ -663,10 +712,7 @@ class Slice:
             # earlier calls may change a CRT flag. Keep an independent memoized
             # slice for predicates so optimistic pointer values cannot leak
             # into branch decisions through registers or stack temporaries.
-            if self.condition_slice is None:
-                self.condition_slice = Slice(self.t, self.im, self.frame, self.args,
-                                             self.memory, self.regs, condition_mode=True)
-            return self.condition_slice.edge_possible(pred, target)
+            return self.constant_slice().edge_possible(pred, target)
         insns = self.im.blocks[pred]
         if not insns:
             return True
@@ -682,6 +728,14 @@ class Slice:
         if a.kind != "const" or b.kind != "const":
             return True
         return (target == ins.d.b) == fn(a.value, b.value)
+
+    def constant_slice(self):
+        if self.condition_mode:
+            return self
+        if self.condition_slice is None:
+            self.condition_slice = Slice(self.t, self.im, self.frame, self.args,
+                                         self.memory, self.regs, condition_mode=True)
+        return self.condition_slice
 
     def load(self, address, size, bi, pos):
         if address.kind == "stack" and address.value[0] == self.frame:
@@ -726,7 +780,8 @@ class Slice:
 
     def target(self, ins, bi, pos):
         op = ins.l if ins.opcode == h.m_call else ins.r
-        return self.eval(op, bi, pos)
+        return self.values(const(self.b.code_address(v.value)) if v.kind == "const" else v
+                           for v in self.eval(op, bi, pos))
 
     def return_value(self, ins, bi, pos):
         vals = []
@@ -799,10 +854,7 @@ class Slice:
             if bi not in reachable:
                 continue
             self.b.check_cancelled()
-            if ins.opcode == h.m_ijmp:
-                targets = self.eval(ins.r, bi, pos)
-            else:
-                targets = self.target(ins, bi, pos)
+            targets = self.target(ins, bi, pos)
             arg_values = self.abi.arguments(self, bi, pos, ins)
             regs = self.abi.snapshot(self, bi, pos)
             ordered = [sorted(vs, key=lambda v: (v.kind == "unknown", v.kind, repr(v.value)))

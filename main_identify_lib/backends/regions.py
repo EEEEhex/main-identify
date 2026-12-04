@@ -12,6 +12,28 @@ class CodeRegion(dict):
     all_blocks = False
 
 
+def flow_kind(ins):
+    if ins.flow is not None:
+        return ins.flow
+    # Decoded fixtures created outside IDA retain their x86 mnemonic form.
+    m = ins.mnemonic
+    if m == "call":
+        return "call"
+    if m == "jmp":
+        return "jump"
+    if m.startswith("j") or m.startswith("loop"):
+        return "branch"
+    if m in ("ret", "retn", "retf", "iret", "ud2", "hlt", "int3"):
+        return "stop"
+    return ""
+
+
+def transfer_operand(ins):
+    if ins.flow is not None:
+        return ins.transfer
+    return ins.operands[0] if ins.operands else None
+
+
 def pc_acquisition(ins, following, stack_register=None):
     if not following or ins.mnemonic != "call" or not ins.operands:
         return False
@@ -33,7 +55,6 @@ def collect_region(start, decode, is_code, is_boundary, is_noreturn,
     queue = deque([start])
     seen = set()
     pic_entries = set()
-    terminals = ("ret", "retn", "retf", "iret", "ud2", "hlt", "int3")
     while queue:
         ea = queue.popleft()
         while ea not in seen:
@@ -54,21 +75,20 @@ def collect_region(start, decode, is_code, is_boundary, is_noreturn,
             if ins is None:
                 break
             result[ea] = ins
-            m, ops = ins.mnemonic, ins.operands
+            flow, op = flow_kind(ins), transfer_operand(ins)
             nxt = ea + ins.size
-            if m in terminals:
+            if flow in ("return", "stop"):
                 break
-            if m == "jmp":
-                if ops and ops[0].kind == "near":
-                    target = ops[0].value
+            if flow == "jump":
+                if op and op.kind == "near":
+                    target = op.value
                     if target == start or not is_boundary(target):
                         queue.append(target)
                 break
-            if m.startswith("j") or m.startswith("loop"):
-                if ops and ops[0].kind == "near":
-                    queue.append(ops[0].value)
-            if m == "call" and ops:
-                target = ops[0].value if ops[0].kind == "near" else None
+            if flow == "branch" and op and op.kind == "near":
+                queue.append(op.value)
+            if flow == "call" and op:
+                target = op.value if op.kind == "near" else None
                 if is_noreturn(target):
                     break
                 if target == nxt:

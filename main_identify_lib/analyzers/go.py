@@ -41,6 +41,8 @@ class GoAnalyzer:
         eligible = [(root, hits) for root, hits in roots.items()
                     if len(hits) >= 2 and PRIMARY_ANCHORS.intersection(hits)]
         eligible.sort(key=lambda pair: (-len(pair[1]), pair[0]))
+        if not eligible:
+            self.report.diagnostics.extend(getattr(self.b, "go_decode_diagnostics", lambda: [])())
         if len(eligible) > 8:
             self.report.diagnostics.append("Go runtime diagnostic search reached its caller budget.")
         for runtime_main, hits in eligible[:8]:
@@ -66,6 +68,7 @@ class GoAnalyzer:
                         or not self.b.is_callable(target)):
                     continue
                 descriptors = [ea for ea in call.data_refs if self.b.is_readonly(ea, self.ptr)
+                               and ea == call.funcval_context
                                and self.b.read_int(ea, self.ptr) == target]
                 static = [ea for ea in call.data_refs
                           if ea == call.funcval_context

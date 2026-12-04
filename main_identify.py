@@ -106,7 +106,7 @@ class MainIdentifyMod(ida_idaapi.plugmod_t):
 
 class MainIdentifyPlugin(ida_idaapi.plugin_t):
     flags = ida_idaapi.PLUGIN_MULTI
-    comment = "Locate Rust, Go and C/C++ main in stripped x86/x64 PE/ELF executables"
+    comment = "Locate Rust, Go and C/C++ main in stripped x86/x64/ARM/AArch64 PE/ELF executables"
     help = "Ctrl-Shift-M: scan; Enter: jump; Edit: apply the selected main name."
     wanted_name = "Main Identify"
     wanted_hotkey = "Ctrl-Shift-M"

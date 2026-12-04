@@ -1,13 +1,17 @@
 """IDA 9.x adapter for Hex-Rays microcode main recovery."""
+from itertools import islice
+
 import ida_bytes
 import ida_funcs
 import ida_fixup
 import ida_ida
 import ida_idaapi
+import ida_idp
 import ida_kernwin
 import ida_name
 import ida_nalt
 import ida_segment
+import ida_segregs
 import ida_ua
 import ida_xref
 import idautils
@@ -15,7 +19,6 @@ import idautils
 from ..arch.x86_operands import decode_memory_operand
 from .regions import CodeRegion, collect_region
 from ..model import Instruction, DecodedOperand
-from ..arch.x86_abi import processor_registers
 from ..formats.go import MAGICS as GO_MAGICS, parse_table
 
 
@@ -29,11 +32,14 @@ class IDABackend:
         return ida_nalt.get_switch_info(ea) is not None
 
     def __init__(self, use_names=True, interactive=False):
-        if ida_ida.inf_get_procname() != "metapc":
-            raise ValueError("Only x86/x64 processors are supported.")
+        self.processor = ida_ida.inf_get_procname()
+        if self.processor not in ("metapc", "ARM"):
+            raise ValueError("Only x86/x64 and ARM/AArch64 processors are supported.")
         self.bits = 64 if ida_ida.inf_is_64bit() else 32
         if ida_ida.inf_is_16bit():
             raise ValueError("16-bit programs are not supported.")
+        if ida_ida.inf_is_be():
+            raise ValueError("Big-endian programs are not supported.")
         filetype = ida_ida.inf_get_filetype()
         self.format = "PE" if filetype == ida_ida.f_PE else "ELF" if filetype == ida_ida.f_ELF else ""
         if not self.format:
@@ -42,7 +48,12 @@ class IDABackend:
         self.use_names = use_names
         self.interactive = interactive
         self._instructions = {}
+        if self.processor == "ARM":
+            from ..arch.arm_abi import processor_registers
+        else:
+            from ..arch.x86_abi import processor_registers
         self.processor_registers = processor_registers(self.bits)
+        self.go_quantum = 4 if self.processor == "ARM" else 1
         self._names = dict(idautils.Names()) if use_names else {}
         self._functions = None
         self._imports = {}
@@ -62,6 +73,21 @@ class IDABackend:
     def import_name(self, ea):
         """Loader import metadata survives stripping; never consult user names."""
         return self._imports.get(ea, "")
+
+    def code_address(self, ea):
+        if ea is not None and self.processor == "ARM" and self.bits == 32:
+            return ea & ~1  # Thumb function pointers encode the ISA in bit zero.
+        return ea
+
+    def thunk_target(self, ea):
+        owner = ida_funcs.get_func(ea) if ea is not None else None
+        if owner and owner.start_ea == ea and owner.flags & ida_funcs.FUNC_THUNK:
+            target = ida_funcs.calc_thunk_func_target(owner)
+            if isinstance(target, tuple):
+                target = target[0]
+            if target != ida_idaapi.BADADDR:
+                return self.code_address(target)
+        return None
 
     def data_refs_from(self, ea):
         return tuple(idautils.DataRefsFrom(ea))
@@ -95,10 +121,19 @@ class IDABackend:
                         if (literal, ea) not in seen and len(found[literal]) < max_hits:
                             seen.add((literal, ea))
                             for ref in idautils.DataRefsTo(ea):
-                                if self.is_code(ref):
-                                    found[literal].append((ea, ref))
+                                code_refs = [ref] if self.is_code(ref) else []
+                                # ARM literal pools hold an absolute pointer;
+                                # the LDR refers to the pool, not the string.
+                                if not code_refs and self.read_int(ref, self.bits//8) == ea:
+                                    code_refs = [at for at in islice(idautils.DataRefsTo(ref), 128)
+                                                 if self.is_code(at)]
+                                for at in code_refs:
+                                    if (ea, at) not in found[literal]:
+                                        found[literal].append((ea, at))
                                     if len(found[literal]) >= max_hits:
                                         break
+                                if len(found[literal]) >= max_hits:
+                                    break
                         offset = data.find(literal, offset+1)
         return found
 
@@ -118,14 +153,14 @@ class IDABackend:
                 if not data:
                     continue
                 for magic in GO_MAGICS:
-                    signature = magic+bytes((0,0,1,self.bits//8))
+                    signature = magic+bytes((0,0,self.go_quantum,self.bits//8))
                     offset = data.find(signature)
                     while offset >= 0:
                         header = ea+offset
                         if header not in seen and len(seen) < 64:
                             seen.add(header)
                             table = parse_table(header,self.bits,ida_bytes.get_bytes,
-                                                idautils.DataRefsTo,self.is_code)
+                                                idautils.DataRefsTo,self.is_code,quantum=self.go_quantum)
                             if table is not None:
                                 self._go_tables.append(table)
                                 evidence.add("Validated Go pclntab function ranges")
@@ -133,7 +168,7 @@ class IDABackend:
                 # Modified runtimes can change the four magic bytes while
                 # retaining the PC table layout. Accept only full moduledata
                 # correlation; this does not infer any function from its name.
-                suffix = bytes((0,0,1,self.bits//8))
+                suffix = bytes((0,0,self.go_quantum,self.bits//8))
                 offset = data.find(suffix)
                 while offset >= 0:
                     header = ea+offset-4
@@ -142,7 +177,7 @@ class IDABackend:
                             and header not in modified_seen and len(modified_seen) < 256):
                         modified_seen.add(header)
                         table = parse_table(header,self.bits,ida_bytes.get_bytes,
-                                            idautils.DataRefsTo,self.is_code,allow_modified=True)
+                                            idautils.DataRefsTo,self.is_code,allow_modified=True,quantum=self.go_quantum)
                         if table is not None:
                             self._go_tables.append(table)
                             evidence.add("Go PC table with modified magic verified by moduledata")
@@ -156,6 +191,20 @@ class IDABackend:
             if bounds:
                 return bounds
         return None
+
+    def go_decode_diagnostics(self):
+        if self.processor != "ARM" or self.bits != 32:
+            return []
+        thumb = ida_idp.str2reg("T")
+        result = []
+        for table in self._go_tables:
+            starts = table.starts[:-1]
+            if len(starts) < 8:
+                continue
+            probes = [starts[len(starts)*n//8] for n in range(1, 8)]
+            if sum(ea % 4 == 0 and ida_segregs.get_sreg(ea, thumb) == 1 for ea in probes) >= 4:
+                result.append("Go ARM code at 0x%x..0x%x is decoded as Thumb (T=1); reanalyse this Go text range in ARM mode (T=0), then scan again. The plugin does not rewrite IDB instruction modes." % (table.starts[0], table.starts[-1]))
+        return result
 
     def go_function_start(self, ea):
         self.go_markers()
@@ -213,6 +262,7 @@ class IDABackend:
     def is_callable(self, ea):
         # Evidence that this is a call/vtable target comes from the analyzer;
         # accept a defined instruction head even if IDA missed the function.
+        ea = self.code_address(ea)
         return self.is_code(ea) and ida_bytes.is_head(ida_bytes.get_full_flags(ea))
 
     def name(self, ea):
@@ -239,6 +289,10 @@ class IDABackend:
         if op.type in (ida_ua.o_near, ida_ua.o_far):
             return DecodedOperand("near", value=op.addr, width=width)
         if op.type in (ida_ua.o_mem, ida_ua.o_phrase, ida_ua.o_displ):
+            if self.processor == "ARM":
+                # Register and memory calculations are left to microcode.
+                # Only an absolute machine operand is used by thunk lookup.
+                return DecodedOperand("mem", value=op.addr, width=width) if op.type == ida_ua.o_mem else DecodedOperand("unknown", width=width)
             return decode_memory_operand(
                 absolute=op.type == ida_ua.o_mem, phrase=op.phrase,
                 has_sib=bool(op.specflag1), sib=op.specflag2, rex=insn.insnpref,
@@ -248,7 +302,36 @@ class IDABackend:
                 vector_index="gather" in insn.get_canon_mnem() or "scatter" in insn.get_canon_mnem())
         return DecodedOperand("unknown", width=width)
 
+    def _decode(self, ea):
+        ins = ida_ua.insn_t()
+        if not ida_ua.decode_insn(ins, ea):
+            return None
+        ops = tuple(self._operand(ins, o) for o in ins.ops if o.type != ida_ua.o_void)
+        flow, transfer = "", None
+        if self.processor == "ARM":
+            refs = tuple(idautils.CodeRefsFrom(ea, False))
+            falls = ea + ins.size in idautils.CodeRefsFrom(ea, True)
+            if ida_idp.is_call_insn(ins):
+                flow = "call"
+                transfer = ops[0] if ops else None
+            elif ida_idp.is_ret_insn(ins):
+                flow = "branch" if falls else "return"
+            elif ida_idp.is_basic_block_end(ins, False):
+                if refs or ins.get_canon_feature() & ida_idp.CF_JUMP:
+                    flow = "branch" if falls else "jump"
+                    transfer = next((op for op in reversed(ops) if op.kind == "near"), None)
+                    if transfer is None and ins.get_canon_mnem().lower() in ("br", "bx"):
+                        transfer = ops[0] if ops else None
+                    if transfer is None and len(refs) == 1:
+                        transfer = DecodedOperand("mem", value=refs[0], width=self.bits//8)
+                elif not falls:
+                    flow = "stop"
+        else:
+            flow = None
+        return Instruction(ea, ins.size, ins.get_canon_mnem().lower(), ops, flow, transfer)
+
     def instructions(self, start, limit=4096):
+        start = self.code_address(start)
         key = (start, limit)
         if key in self._instructions:
             return self._instructions[key]
@@ -258,11 +341,7 @@ class IDABackend:
         go_bounds = self.go_function_bounds(start)
 
         def decode(ea):
-            ins = ida_ua.insn_t()
-            if not ida_ua.decode_insn(ins, ea):
-                return None
-            ops = tuple(self._operand(ins, o) for o in ins.ops if o.type != ida_ua.o_void)
-            return Instruction(ea, ins.size, ins.get_canon_mnem().lower(), ops)
+            return self._decode(ea)
 
         def boundary(ea):
             if ea == start:
@@ -308,11 +387,10 @@ class IDABackend:
             if len(result) >= limit:
                 result.truncated = True
                 break
-            ins = ida_ua.insn_t()
-            if not ida_ua.decode_insn(ins, ea) or ea + ins.size > bounds[1]:
+            ins = self._decode(ea)
+            if ins is None or ea + ins.size > bounds[1]:
                 continue
-            ops = tuple(self._operand(ins, o) for o in ins.ops if o.type != ida_ua.o_void)
-            result[ea] = Instruction(ea, ins.size, ins.get_canon_mnem().lower(), ops)
+            result[ea] = ins
         self._instructions[key] = result
         return result
 

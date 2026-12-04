@@ -3,6 +3,7 @@ from collections import deque
 
 from ..model import Candidate, State, UNKNOWN, Value
 from .base import StartupAnalyzer
+from ..backends.regions import flow_kind, transfer_operand
 
 
 def normalize_import(name):
@@ -32,11 +33,16 @@ class CppAnalyzer(StartupAnalyzer):
             name = getattr(self.b, "import_name", lambda ea: "")(address)
             if name or not self.b.is_callable(address):
                 break
+            thunk = getattr(self.b, "thunk_target", lambda ea: None)(address)
+            if thunk is not None:
+                hops.append(address)
+                address = thunk
+                continue
             ins = list(self.b.instructions(address, 8).values())
             useful = [i for i in ins if i.mnemonic not in ("nop", "endbr64", "endbr32")]
-            if not useful or useful[0].mnemonic != "jmp" or not useful[0].operands:
+            if not useful or flow_kind(useful[0]) != "jump" or not transfer_operand(useful[0]):
                 break
-            v = self.t.value(useful[0].operands[0], State())
+            v = self.t.value(transfer_operand(useful[0]), State())
             if v.kind == "import":
                 name = getattr(self.b, "import_name", lambda ea: "")(v.value)
                 break

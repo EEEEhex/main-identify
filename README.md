@@ -1,7 +1,7 @@
 # Main Identify
 > A ida plugin for locating the `main` entry point in C, Go, and Rust programs.
 
-Identify the user-defined `main` function in stripped Rust, Go, and C/C++ binaries. The current version supports **Rust (with std), Go, and C/C++**, targeting **x86/x64** architectures and **PE/ELF** formats.
+Identify the user-defined `main` function in stripped Rust, Go, and C/C++ binaries. The current version supports **Rust (with std), Go, and C/C++**, targeting **x86/x64/Arm** architectures and **PE/ELF** formats.
 
 ## Installation
 
